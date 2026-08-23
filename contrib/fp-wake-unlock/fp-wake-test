@@ -1,0 +1,98 @@
+#!/bin/sh
+# Decide, once and for all, whether the fingerprint reader can wake this
+# machine. Run as root:  sudo ./fp-wake-test
+#
+# Every other wakeup source drowns the answer out -- a touchpad wakes on the
+# slightest contact and ends the suspend in a couple of seconds, long before you
+# can touch the reader. So this silences them all (except the power button, so
+# you are never stranded), suspends, and then reports which interrupt actually
+# woke the machine.
+#
+# Everything is restored on the way out, including if you interrupt it.
+set -e
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "run this as root: sudo $0" >&2
+  exit 1
+fi
+
+STATE=$(mktemp /tmp/fp-wake-test.XXXXXX)
+
+# The reader, its USB controller and the PCI bridge above it must stay armed,
+# and so must the power button -- it is the escape hatch.
+KEEP='PNP0C0C|0000:00:08.1|0000:03:00.4|/usb'
+
+restore() {
+  while IFS='	' read -r node value; do
+    [ -n "$node" ] && echo "$value" > "$node" 2>/dev/null || true
+  done < "$STATE"
+  rm -f "$STATE"
+  echo "wakeup sources restored."
+}
+trap restore EXIT INT TERM
+
+echo "Silencing other wakeup sources..."
+for node in /sys/bus/*/devices/*/power/wakeup; do
+  [ "$(cat "$node" 2>/dev/null)" = "enabled" ] || continue
+  case "$node" in
+    *PNP0C0C*|*0000:00:08.1*|*0000:03:00.4*|*/usb*) continue ;;
+  esac
+  printf '%s\t%s\n' "$node" "enabled" >> "$STATE"
+  echo disabled > "$node" 2>/dev/null || true
+  echo "  muted $(echo "$node" | sed 's|/sys/bus/||; s|/power/wakeup||')"
+done
+
+# A watchdog, in case the machine never comes back and has to be power-cycled:
+# these nodes all reset to their defaults at boot anyway, so nothing is
+# permanently changed either way.
+
+echo
+echo "================================================================"
+echo " The machine will suspend in 10 seconds."
+echo
+echo " Then TOUCH THE FINGERPRINT READER -- and nothing else."
+echo " Do not touch the touchpad, the keyboard, or the lid."
+echo
+echo " If nothing happens after ~30 seconds, press the power button;"
+echo " that still works, and the test will report that too."
+echo "================================================================"
+echo
+i=10
+while [ $i -gt 0 ]; do printf '\r  %2d ' "$i"; sleep 1; i=$((i - 1)); done
+printf '\r      \r'
+
+systemctl suspend
+sleep 3
+
+irq=$(cat /sys/power/pm_wakeup_irq 2>/dev/null || true)
+echo
+echo "=============================== RESULT ==============================="
+if [ -z "$irq" ]; then
+  echo "The kernel did not record a wakeup IRQ. Inconclusive."
+else
+  line=$(grep -E "^[[:space:]]*$irq:" /proc/interrupts || true)
+  owner=$(printf '%s' "$line" | sed 's/.*  //')
+  echo "Woken by IRQ $irq -- $owner"
+  echo
+  case "$line" in
+    *xhci_hcd*)
+      case "$line" in
+        *0000:03:00.4*)
+          echo "That is the USB controller the fingerprint reader is on."
+          echo "=> The reader CAN wake this machine. Wake-by-fingerprint works." ;;
+        *)
+          echo "That is a USB controller, but not the reader's (03:00.4)."
+          echo "=> Something else on USB woke it." ;;
+      esac ;;
+    *pinctrl_amd*)
+      echo "That is the AMD GPIO controller -- the touchpad, lid and power"
+      echo "button all sit behind it. If you only pressed the power button,"
+      echo "that is the expected answer and the reader did NOT wake it." ;;
+    *)
+      echo "=> Not the fingerprint reader." ;;
+  esac
+fi
+echo "======================================================================"
+echo
+echo "For reference, the reader's controller is IRQ:"
+grep -E "0000:03:00.4.*xhci" /proc/interrupts || echo "  (not found)"

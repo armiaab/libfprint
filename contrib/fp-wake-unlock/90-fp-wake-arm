@@ -1,0 +1,30 @@
+#!/bin/sh
+# systemd sleep hook: arm the fingerprint reader as a wakeup source, but only
+# when nothing else already has.
+#
+# The ELAN match-on-chip sensor only senses a finger while an identify command
+# is outstanding, and libfprint only issues one while an application is
+# verifying. When the session was locked before the suspend, fp-unlock is that
+# application and libfprint has already done the work -- so the common case here
+# is that there is nothing to do. The checks below are deliberately pure shell,
+# so that case never starts a Python interpreter.
+[ "$1" = "pre" ] || exit 0
+
+# fp-unlock has a scan open: libfprint owns the arming, and it does it in a way
+# that survives the resume. Stay out of the way.
+[ -e /run/fp-unlock/armed ] && exit 0
+
+for dev in /sys/bus/usb/devices/*/; do
+  [ "$(cat "$dev/idVendor" 2>/dev/null)" = "04f3" ] || continue
+  case "$(cat "$dev/idProduct" 2>/dev/null)" in
+    0c00 | 0c4c | 0c5e | 0c7c | 0c90) ;;
+    *) continue ;;
+  esac
+
+  # Already armed, by libfprint or by a previous run of this hook.
+  [ "$(cat "$dev/power/wakeup" 2>/dev/null)" = "enabled" ] && exit 0
+
+  exec /usr/local/libexec/fp-wake-arm
+done
+
+exit 0

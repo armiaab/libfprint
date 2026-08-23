@@ -1,0 +1,35 @@
+[Unit]
+Description=Unlock the desktop session with the fingerprint reader
+Documentation=file:///usr/local/share/doc/fp-wake-unlock/README.md
+After=systemd-logind.service dbus.service
+Wants=dbus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/fp-unlock
+
+# Holds the "a scan is armed" flag fp-lock-suspend waits on. systemd removes
+# the directory when the service stops, so a killed daemon leaves no stale flag.
+RuntimeDirectory=fp-unlock
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=5
+
+# It needs root to unlock a session without a polkit prompt and to talk to
+# fprintd, but nothing else.
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

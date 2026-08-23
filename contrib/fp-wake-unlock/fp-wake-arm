@@ -1,0 +1,150 @@
+#!/usr/bin/python3
+"""Arm an ELAN match-on-chip fingerprint reader so that touching it can wake
+the machine, then enable USB remote wakeup for it.
+
+This is a *fallback*. When fp-unlock has a verification running -- which is the
+case whenever the session was locked before the suspend -- libfprint arms the
+sensor and enables wakeup by itself, and does it in a way that also survives the
+resume, so one touch both wakes and unlocks. This script only steps in for
+suspends that begin with the session still unlocked, such as closing the lid:
+it gets you the wake, but the pending match is lost to the device reset on the
+next claim, so unlocking costs a second touch.
+
+Bails out harmlessly if the reader is missing or already armed or claimed.
+"""
+import os
+import sys
+import glob
+import subprocess
+import time
+
+import gi
+gi.require_version('GUsb', '1.0')
+from gi.repository import GUsb, GLib
+
+VENDOR = 0x04f3
+PRODUCTS = (0x0c00, 0x0c4c, 0x0c5e, 0x0c7c, 0x0c90)
+
+FP_UNLOCK_ARMED = '/run/fp-unlock/armed'
+
+EP_CMD_OUT = 0x01
+CMD_IDENTIFY = bytes((0x40, 0xff, 0x03))
+SEND_TIMEOUT = 2000
+
+
+def log(msg):
+    print(f"fp-wake-arm: {msg}", flush=True)
+
+
+def sysfs_for(bus, addr):
+    """Locate the sysfs node for a USB device by its bus number and address."""
+    for path in glob.glob('/sys/bus/usb/devices/*/'):
+        try:
+            if int(open(path + 'busnum').read()) != bus:
+                continue
+            if int(open(path + 'devnum').read()) != addr:
+                continue
+        except (OSError, ValueError):
+            continue
+        return path
+    return None
+
+
+def main():
+    ctx = GUsb.Context.new()
+    ctx.enumerate()
+
+    dev = None
+    for pid in PRODUCTS:
+        dev = ctx.find_by_vid_pid(VENDOR, pid)
+        if dev is not None:
+            break
+    if dev is None:
+        log('no supported ELAN reader found')
+        return 0
+
+    node = sysfs_for(dev.get_bus(), dev.get_address())
+    if node is None:
+        log('could not locate the reader in sysfs')
+        return 0
+
+    # If wakeup is already on, libfprint armed the sensor for a verify that is
+    # genuinely in progress. Do not interfere with it.
+    try:
+        if open(node + 'power/wakeup').read().strip() == 'enabled':
+            log('already armed by libfprint; nothing to do')
+            return 0
+    except OSError:
+        pass
+
+    # fp-unlock holds a scan open. Even if libfprint has not enabled wakeup yet,
+    # stopping fprintd below would tear that verification down -- and with it
+    # the one-touch unlock. Leave it alone.
+    if os.path.exists(FP_UNLOCK_ARMED):
+        log('fp-unlock has a scan armed; leaving the reader to it')
+        return 0
+
+    try:
+        dev.open()
+    except GLib.Error as e:
+        log(f'cannot open reader ({e.message}); leaving it alone')
+        return 0
+
+    try:
+        try:
+            dev.claim_interface(0, GUsb.DeviceClaimInterfaceFlags.BIND_KERNEL_DRIVER)
+        except GLib.Error:
+            # fprintd keeps the reader open while it is alive, even when idle.
+            # It is D-Bus activated, so stopping it here is harmless: it comes
+            # straight back the next time something authenticates.
+            log('reader busy; stopping fprintd and retrying')
+            subprocess.run(['systemctl', 'stop', 'fprintd'],
+                           check=False, timeout=10)
+            time.sleep(0.5)
+            try:
+                dev.claim_interface(0, GUsb.DeviceClaimInterfaceFlags.BIND_KERNEL_DRIVER)
+            except GLib.Error as e:
+                log(f'still busy ({e.message}); leaving it alone')
+                return 0
+
+        try:
+            # Put the sensor into "wait for a finger and match" mode. The reply
+            # arrives on the match-on-chip endpoint whenever a finger lands; we
+            # deliberately do not read it, and we must not send the abort
+            # command afterwards, or the sensor would stop scanning.
+            dev.bulk_transfer(EP_CMD_OUT, CMD_IDENTIFY, SEND_TIMEOUT, None)
+        except GLib.Error as e:
+            log(f'could not arm the sensor: {e.message}')
+            return 1
+        finally:
+            try:
+                dev.release_interface(0, GUsb.DeviceClaimInterfaceFlags(0))
+            except GLib.Error:
+                pass
+    finally:
+        try:
+            dev.close()
+        except GLib.Error:
+            pass
+
+    try:
+        with open(node + 'power/wakeup', 'w') as f:
+            f.write('enabled')
+    except OSError as e:
+        log(f'could not enable USB wakeup: {e}')
+        return 1
+
+    # The kernel resets the device on resume, so persist must stay off or the
+    # reader comes back in an unusable state.
+    try:
+        with open(node + 'power/persist', 'w') as f:
+            f.write('0')
+    except OSError:
+        pass
+
+    log(f'armed, wakeup enabled ({node})')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

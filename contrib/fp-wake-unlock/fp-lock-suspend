@@ -1,0 +1,31 @@
+#!/bin/sh
+# Lock the session, wait for the fingerprint reader to be armed, then suspend.
+#
+# Bound to Super+L in place of GNOME's plain "lock screen" action. GNOME's
+# default leaves the machine awake with the shield up, which is the one state
+# the fingerprint reader cannot help with: it is not a wakeup source (nothing is
+# suspended) and GNOME has not armed it (no unlock prompt is showing).
+#
+# Waiting for fp-unlock to arm a scan before suspending is what makes a single
+# touch both wake and unlock the machine: the arming has to be in place before
+# logind announces the suspend, because that is when fprintd parks the device
+# and enables USB remote wakeup.
+ARMED=/run/fp-unlock/armed
+TIMEOUT=50          # tenths of a second
+
+loginctl lock-session
+
+i=0
+while [ ! -e "$ARMED" ] && [ $i -lt $TIMEOUT ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+
+if [ ! -e "$ARMED" ]; then
+  # fp-unlock is not running, or something else is holding the reader. Suspend
+  # anyway: 90-fp-wake-arm still arms the sensor, it just costs a second touch
+  # to unlock afterwards.
+  echo "fp-lock-suspend: reader not armed, suspending anyway" >&2
+fi
+
+systemctl suspend
