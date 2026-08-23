@@ -26,7 +26,9 @@ assert d.has_feature(FPrint.DeviceFeature.IDENTIFY)
 assert d.has_feature(FPrint.DeviceFeature.VERIFY)
 assert d.has_feature(FPrint.DeviceFeature.DUPLICATES_CHECK)
 assert d.has_feature(FPrint.DeviceFeature.STORAGE)
-assert d.has_feature(FPrint.DeviceFeature.STORAGE_LIST)
+# The sensor only answers the "finger info" command right after a successful
+# match, so the stored prints cannot be enumerated on demand.
+assert not d.has_feature(FPrint.DeviceFeature.STORAGE_LIST)
 assert d.has_feature(FPrint.DeviceFeature.STORAGE_DELETE)
 assert d.has_feature(FPrint.DeviceFeature.STORAGE_CLEAR)
 
@@ -37,10 +39,6 @@ d.open_sync()
 
 print("clearing device storage")
 d.clear_storage_sync()
-
-print("ensuring device storage is empty")
-stored = d.list_prints_sync()
-assert len(stored) == 0
 
 d.close_sync()
 del d

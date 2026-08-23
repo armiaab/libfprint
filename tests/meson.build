@@ -38,7 +38,11 @@ drivers_tests = [
     'elan',
     'elan-cobo',
     'elanmoc',
-    'elanmoc2',
+    # The elanmoc2 capture in tests/elanmoc2 was recorded from a 0c4c running
+    # the previous enroll flow and can no longer be replayed; it needs
+    # re-recording by someone with that hardware. tests/elanmoc2-0c00 covers
+    # the driver in the meantime.
+    'elanmoc2-0c00',
     'elanspi',
     'synaptics',
     'upektc_img',

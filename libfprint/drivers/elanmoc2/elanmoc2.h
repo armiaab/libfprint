@@ -48,6 +48,13 @@
 #define ELANMOC2_EP_MOC_CMD_IN (0x4 | FPI_USB_ENDPOINT_IN)
 #define ELANMOC2_USB_SEND_TIMEOUT 10000
 #define ELANMOC2_USB_RECV_TIMEOUT 10000
+/* Commands that block until the user touches the sensor must never time out;
+ * they are aborted through the driver cancellable instead. */
+#define ELANMOC2_USB_WAIT_FINGER_TIMEOUT 0
+/* The sensor answers commands in well under 100ms, and only answers the abort
+ * command when it actually had something to abort, so draining must give up
+ * quickly instead of stalling every cancel and close. */
+#define ELANMOC2_USB_DRAIN_TIMEOUT 300
 
 // Response codes
 #define ELANMOC2_RESP_MOVE_DOWN 0x41
@@ -77,7 +84,11 @@ typedef struct elanmoc2_cmd
   int            in_len;
   int            ep_in;
   unsigned short devices;
-  gboolean       is_cancellable;
+  /* The sensor only answers this command once a finger has been presented.
+   * Such commands are submitted without a timeout, are cancelled through
+   * FpiDeviceElanMoC2.cmd_cancellable, and their reply is read by a dedicated
+   * state machine state so that it can be re-armed after a system suspend. */
+  gboolean       waits_for_finger;
   gboolean       ssm_not_required;
 } Elanmoc2Cmd;
 
@@ -89,7 +100,7 @@ static const Elanmoc2Cmd cmd_identify = {
   .out_len = 3,
   .in_len = 2,
   .ep_in = ELANMOC2_EP_MOC_CMD_IN,
-  .is_cancellable = TRUE,
+  .waits_for_finger = TRUE,
 };
 
 static const Elanmoc2Cmd cmd_enroll = {
@@ -97,7 +108,7 @@ static const Elanmoc2Cmd cmd_enroll = {
   .out_len = 7,
   .in_len = 2,
   .ep_in = ELANMOC2_EP_MOC_CMD_IN,
-  .is_cancellable = TRUE,
+  .waits_for_finger = TRUE,
 };
 
 
@@ -166,25 +177,36 @@ enum IdentifyStates {
   IDENTIFY_GET_NUM_ENROLLED,
   IDENTIFY_CHECK_NUM_ENROLLED,
   IDENTIFY_IDENTIFY,
+  IDENTIFY_WAIT_FINGER,
   IDENTIFY_GET_FINGER_INFO,
   IDENTIFY_CHECK_FINGER_INFO,
+  /* Entered only while the system suspends; see elanmoc2_suspend(). It sits
+   * past IDENTIFY_CHECK_FINGER_INFO so that the regular flow can never fall
+   * into it. */
+  IDENTIFY_SUSPENDED,
   IDENTIFY_NUM_STATES
 };
 
 enum EnrollStates {
   ENROLL_GET_NUM_ENROLLED,
   ENROLL_CHECK_NUM_ENROLLED,
-  ENROLL_EARLY_REENROLL_CHECK,
-  ENROLL_GET_ENROLLED_FINGER_INFO,
-  ENROLL_ATTEMPT_DELETE,
-  ENROLL_CHECK_DELETED,
-  ENROLL_WIPE_SENSOR,
+  /* The eight counted stages */
   ENROLL_ENROLL,
+  ENROLL_WAIT_FINGER,
   ENROLL_CHECK_ENROLLED,
-  ENROLL_LATE_REENROLL_CHECK,
+  /* Duplicate handling, once the stages are done, so that it costs no press */
+  ENROLL_COLLISION_CHECK,
+  ENROLL_CHECK_COLLISION,
   ENROLL_COMMIT,
   ENROLL_CHECK_COMMITTED,
   ENROLL_NUM_STATES
+};
+
+enum DeleteStates {
+  DELETE_GET_NUM_ENROLLED,
+  DELETE_DELETE,
+  DELETE_CHECK_DELETED,
+  DELETE_NUM_STATES
 };
 
 enum ClearStorageStates {
